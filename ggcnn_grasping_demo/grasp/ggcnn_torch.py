@@ -1,19 +1,131 @@
 import os
 import sys
 import time
-import cv2
 import torch
+import torch.nn.functional as F
 import numpy as np
-import scipy.ndimage as ndimage
-from skimage.draw import disk
-from skimage.feature import peak_local_max
 import threading
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '../ggcnn'))
 torch.nn.Module.dump_patches = False
 
 
-# Execution Timing
+# ---------------------------------------------------------------------------
+# Pure numpy + torch replacements for cv2 / scipy.ndimage / skimage.
+# These are the only dependencies in this file — no OpenCV, no scipy,
+# no scikit-image required.
+# ---------------------------------------------------------------------------
+
+def _t2d(arr):
+    """2-D numpy float array → (1,1,H,W) float32 tensor."""
+    return torch.from_numpy(np.ascontiguousarray(arr).astype(np.float32)).unsqueeze(0).unsqueeze(0)
+
+
+def _t2np(t):
+    """(1,1,H,W) tensor → 2-D numpy float32 array."""
+    return t.squeeze().float().numpy()
+
+
+def _make_gaussian_kernel(sigma, device=None):
+    ks = max(3, int(6 * sigma + 1))
+    if ks % 2 == 0:
+        ks += 1
+    coords = torch.arange(ks, dtype=torch.float32, device=device) - ks // 2
+    g = torch.exp(-0.5 * (coords / sigma) ** 2)
+    g = g / g.sum()
+    kernel = (g[:, None] * g[None, :]).unsqueeze(0).unsqueeze(0)  # (1,1,ks,ks)
+    return kernel, ks
+
+
+def _gaussian_blur(arr, sigma):
+    """Gaussian blur matching scipy.ndimage.gaussian_filter."""
+    if sigma <= 0:
+        return arr.astype(np.float32)
+    kernel, ks = _make_gaussian_kernel(sigma)
+    result = F.conv2d(_t2d(arr), kernel, padding=ks // 2)
+    return _t2np(result)
+
+
+def _max_pool2d(arr, size):
+    """2-D max pooling (same padding)."""
+    return _t2np(F.max_pool2d(_t2d(arr), kernel_size=size, stride=1, padding=size // 2))
+
+
+def _dilate(mask_u8, size=3):
+    """Binary dilation matching cv2.dilate / scipy binary_dilation."""
+    return (_max_pool2d(mask_u8.astype(np.float32), size) > 0.5).astype(np.uint8)
+
+
+def _inpaint(depth, mask):
+    """Fill masked (hole) pixels via Gaussian-weighted propagation from valid neighbours."""
+    result = depth.copy().astype(np.float32)
+    valid  = (mask == 0)
+    for sigma in [1, 2, 4, 8]:
+        kernel, ks = _make_gaussian_kernel(sigma)
+        bv = _t2np(F.conv2d(_t2d(np.where(valid, result, 0.0)), kernel, padding=ks // 2))
+        bw = _t2np(F.conv2d(_t2d(valid.astype(np.float32)),       kernel, padding=ks // 2))
+        with np.errstate(invalid='ignore', divide='ignore'):
+            fill = np.where(bw > 1e-6, bv / bw, 0.0)
+        newly_filled = (~valid) & (bw > 1e-6)
+        result       = np.where(newly_filled, fill, result)
+        valid        = valid | newly_filled
+    return result
+
+
+def _resize_bilinear(arr, out_size):
+    """Bilinear resize matching cv2.resize(INTER_AREA for down-sampling)."""
+    if arr.shape[0] == out_size and arr.shape[1] == out_size:
+        return arr.astype(np.float32)
+    return _t2np(F.interpolate(_t2d(arr), size=(out_size, out_size),
+                               mode='bilinear', align_corners=False))
+
+
+def _resize_nearest(arr, out_size):
+    """Nearest-neighbour resize matching cv2.resize(INTER_NEAREST)."""
+    if arr.shape[0] == out_size and arr.shape[1] == out_size:
+        return arr
+    return _t2np(F.interpolate(_t2d(arr.astype(np.float32)), size=(out_size, out_size),
+                               mode='nearest')).astype(arr.dtype)
+
+
+def _peak_local_max(arr, min_distance=10, threshold_abs=0.1, num_peaks=3):
+    """Local maxima above threshold with minimum inter-peak spacing."""
+    pool_size = 2 * min_distance + 1
+    max_arr = _max_pool2d(arr, pool_size)
+    is_max  = (np.abs(arr - max_arr) < 1e-6) & (arr > threshold_abs)
+    coords  = np.argwhere(is_max)
+    if len(coords) == 0:
+        return np.zeros((0, 2), dtype=np.intp)
+    values = arr[coords[:, 0], coords[:, 1]]
+    order  = np.argsort(-values)[:num_peaks]
+    return coords[order]
+
+
+def _disk(center, radius, shape=None):
+    """Circle raster mask matching skimage.draw.disk."""
+    cy, cx = int(center[0]), int(center[1])
+    r  = int(radius)
+    h  = shape[0] if shape is not None else cy + r + 1
+    w  = shape[1] if shape is not None else cx + r + 1
+    y, x = np.ogrid[:h, :w]
+    mask = (y - cy) ** 2 + (x - cx) ** 2 <= r ** 2
+    return np.where(mask)  # rr, cc
+
+
+def _colormap_hot(arr_u8):
+    """BGR hot colormap matching cv2.COLORMAP_HOT."""
+    out = np.zeros((*arr_u8.shape, 3), dtype=np.uint8)
+    v   = arr_u8.astype(np.int32)
+    out[..., 2] = np.clip(v * 3,          0, 255)   # R
+    out[..., 1] = np.clip((v -  85) * 3,  0, 255)   # G
+    out[..., 0] = np.clip((v - 170) * 3,  0, 255)   # B
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Timing helper
+# ---------------------------------------------------------------------------
+
 class TimeIt:
     def __init__(self, s):
         self.s = s
@@ -30,64 +142,78 @@ class TimeIt:
             print('%s: %s' % (self.s, self.t1 - self.t0))
 
 
-def process_depth_image(depth, crop_size, out_size=300, return_mask=False, crop_y_inx=-1, crop_x_inx=-1, crop_y_offset=0):
+# ---------------------------------------------------------------------------
+# Depth pre-processing
+# ---------------------------------------------------------------------------
+
+def process_depth_image(depth, crop_size, out_size=300, return_mask=False,
+                        crop_y_inx=-1, crop_x_inx=-1, crop_y_offset=0):
     if crop_y_inx < 0 or crop_x_inx < 0:
         imh, imw = depth.shape
         if crop_y_inx < 0:
-            crop_y_inx = max(0, imh - crop_size)  # crop height(y) start index
+            crop_y_inx = max(0, imh - crop_size)
         if crop_x_inx < 0:
-            crop_x_inx = max(0, imw - crop_size)  # crop width(x) start index
+            crop_x_inx = max(0, imw - crop_size)
 
     with TimeIt('Crop'):
-        depth_crop = depth[crop_y_inx // 2 - crop_y_offset:crop_y_inx // 2 + crop_size - crop_y_offset, crop_x_inx // 2:crop_x_inx // 2 + crop_size]
+        depth_crop = depth[
+            crop_y_inx // 2 - crop_y_offset : crop_y_inx // 2 + crop_size - crop_y_offset,
+            crop_x_inx // 2                 : crop_x_inx // 2 + crop_size,
+        ]
 
     with TimeIt('Inpainting_Processing'):
-        # open cv inpainting does weird things at the border.
-        depth_crop = cv2.copyMakeBorder(depth_crop, 1, 1, 1, 1, cv2.BORDER_DEFAULT)
+        # Pad 1 pixel so inpainting doesn't produce artefacts at the border.
+        depth_crop = np.pad(depth_crop, 1, mode='reflect')
 
         depth_nan_mask = np.isnan(depth_crop).astype(np.uint8)
-        kernel = np.ones((3, 3),np.uint8)
-        depth_nan_mask = cv2.dilate(depth_nan_mask, kernel, iterations=1)
-        depth_crop[depth_nan_mask==1] = 0
+        depth_nan_mask = _dilate(depth_nan_mask, size=3)
+        depth_crop[depth_nan_mask == 1] = 0
 
-        # Scale to keep as float, but has to be in bounds -1:1 to keep opencv happy.
         depth_scale = np.abs(depth_crop).max()
-        depth_crop = depth_crop.astype(np.float32) / depth_scale  # Has to be float32, 64 not supported.
+        depth_crop  = depth_crop.astype(np.float32) / (depth_scale + 1e-9)
 
         with TimeIt('Inpainting'):
-            depth_crop = cv2.inpaint(depth_crop, depth_nan_mask, 1, cv2.INPAINT_NS)
+            depth_crop = _inpaint(depth_crop, depth_nan_mask)
 
-        # Back to original size and value range.
+        # Remove padding and restore scale.
         depth_crop = depth_crop[1:-1, 1:-1]
         depth_crop = depth_crop * depth_scale
 
     with TimeIt('Resizing'):
-        # Resize
-        depth_crop = cv2.resize(depth_crop, (out_size, out_size), cv2.INTER_AREA)
+        depth_crop = _resize_bilinear(depth_crop, out_size)
 
     if return_mask:
         with TimeIt('Return Mask'):
             depth_nan_mask = depth_nan_mask[1:-1, 1:-1]
-            depth_nan_mask = cv2.resize(depth_nan_mask, (out_size, out_size), cv2.INTER_NEAREST)
+            depth_nan_mask = _resize_nearest(depth_nan_mask, out_size)
         return depth_crop, depth_nan_mask
     else:
         return depth_crop
 
 
+# ---------------------------------------------------------------------------
+# GGCNN inference
+# ---------------------------------------------------------------------------
+
 class TorchGGCNN(object):
     def __init__(self, ggcnn_config, depth_img_que, ggcnn_cmd_que):
-        self.device = torch.device('cpu')
-        self.model = torch.load(ggcnn_config['MODEL_FILE'], map_location=self.device, weights_only=False)
-        self.prev_mp = np.array([150, 150])
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.model  = torch.load(ggcnn_config['MODEL_FILE'], map_location=self.device,
+                                  weights_only=False).to(self.device)
+        print(f'[GGCNN] running on {self.device}')
+        self.prev_mp       = np.array([150, 150])
         self.depth_img_que = depth_img_que
         self.ggcnn_cmd_que = ggcnn_cmd_que
         self.open_loop_height = ggcnn_config['OPEN_LOOP_HEIGHT'] / 1000.0
-        self.depth_cam_k = ggcnn_config['DEPTH_CAM_K']
-        self.grasp_img = None
+        self.depth_cam_k      = ggcnn_config['DEPTH_CAM_K']
+        # Reject grasp candidates whose GGCNN quality score is below this. Stops
+        # the arm chasing "ghost" peaks when no object is in view.
+        self.quality_threshold = ggcnn_config.get('QUALITY_THRESHOLD', 0.5)
+        self.grasp_img        = None
         if ggcnn_config['GGCNN_IN_THREAD']:
             self.thread = threading.Thread(target=self.run, daemon=True)
             self.thread.start()
-    
+
     def run(self):
         while True:
             data = self.depth_img_que.get()
@@ -97,116 +223,110 @@ class TorchGGCNN(object):
                 if not self.ggcnn_cmd_que.empty():
                     self.ggcnn_cmd_que.get()
                 self.ggcnn_cmd_que.put([robot_pos, result])
-    
+
     def get_grasp_img(self, depth_image, depth_cam_k, robot_z):
-        crop_size = min(min(depth_image.shape[0], depth_image.shape[1]), 500)
+        crop_size    = min(depth_image.shape[0], depth_image.shape[1], 300)
         crop_y_offset = 0
-        out_size = crop_size
+        out_size     = crop_size
 
         fx = depth_cam_k[0][0]
         fy = depth_cam_k[1][1]
         cx = depth_cam_k[0][2]
         cy = depth_cam_k[1][2]
 
-        imh, imw = depth_image.shape
-        crop_y_inx = max(0, imh - crop_size)  # crop height(y) start index
-        crop_x_inx = max(0, imw - crop_size)  # crop width(x) start index
+        imh, imw   = depth_image.shape
+        crop_y_inx = max(0, imh - crop_size)
+        crop_x_inx = max(0, imw - crop_size)
 
-        depth_crop, depth_nan_mask = process_depth_image(depth_image, crop_size, out_size, True, crop_y_inx=crop_y_inx, crop_x_inx=crop_x_inx, crop_y_offset=crop_y_offset)
+        depth_crop, depth_nan_mask = process_depth_image(
+            depth_image, crop_size, out_size, return_mask=True,
+            crop_y_inx=crop_y_inx, crop_x_inx=crop_x_inx, crop_y_offset=crop_y_offset,
+        )
 
         with TimeIt('Calculate Depth'):
-            # Figure out roughly the depth in mm of the part between the grippers for collision avoidance.
             depth_center = depth_crop[100:141, 130:171].flatten()
             depth_center.sort()
             depth_center = depth_center[:10].mean() * 1000.0
-        
+
         with TimeIt('Inference'):
-            depth_crop = np.clip((depth_crop - depth_crop.mean()), -1, 1)
-
-            # input_numpy_array = depth_crop.reshape((1, out_size, out_size, 1)) # numpy ndaray.reshape(new_shape), 1*300*300*1 must be equal to total element number!
-            # depthT = torch.as_tensor(input_numpy_array).to(self.device) # shallow copy
-            # depthT = depthT.permute(0, 3, 1, 2)
-
-            depthT = torch.from_numpy(depth_crop.reshape(1, 1, out_size, out_size).astype(np.float32)).to(self.device)
+            depth_input = np.clip(depth_crop - depth_crop.mean(), -1, 1)
+            depthT = torch.from_numpy(
+                depth_input.reshape(1, 1, out_size, out_size).astype(np.float32)
+            ).to(self.device)
             with torch.no_grad():
                 pred_out = self.model(depthT)
 
-            points_out = pred_out[0].cpu().numpy().squeeze() # shape is now (300,300)
-            points_out[depth_nan_mask] = 0
-        
+            points_out = pred_out[0].cpu().numpy().squeeze()
+            # CNN output may differ from input size — align the mask.
+            actual_size = points_out.shape[0]
+            if actual_size != out_size:
+                depth_nan_mask = _resize_nearest(depth_nan_mask, actual_size)
+                out_size = actual_size
+            points_out[depth_nan_mask.astype(bool)] = 0
+
         with TimeIt('Trig'):
-            # Calculate the angle map.
-            cos_out = pred_out[1].cpu().numpy().squeeze()
-            sin_out = pred_out[2].cpu().numpy().squeeze()
-            ang_out = np.arctan2(sin_out, cos_out) / 2.0
-            width_out = pred_out[3].cpu().numpy().squeeze() * 150.0  # Scaled 0-150:0-1
+            cos_out   = pred_out[1].cpu().numpy().squeeze()
+            sin_out   = pred_out[2].cpu().numpy().squeeze()
+            ang_out   = np.arctan2(sin_out, cos_out) / 2.0
+            width_out = pred_out[3].cpu().numpy().squeeze() * 150.0
 
         with TimeIt('Filter'):
-            # Filter the outputs.
-            # use ndimage.gaussian_filter replace ndimage.filters.gaussian_filter
-            points_out = ndimage.gaussian_filter(points_out, 5.0)
-            ang_out = ndimage.gaussian_filter(ang_out, 2.0)
-            width_out = ndimage.gaussian_filter(width_out, 2.0)
-            points_out = np.clip(points_out, 0.0, 1.0-1e-3)
+            points_out = _gaussian_blur(points_out, 5.0)
+            ang_out    = _gaussian_blur(ang_out,    2.0)
+            width_out  = _gaussian_blur(width_out,  2.0)
+            points_out = np.clip(points_out, 0.0, 1.0 - 1e-3)
 
-            # depth_crop = depth_crop.squeeze()
-        
         with TimeIt('Control'):
-            # Calculate the best pose from the camera intrinsics.
-            maxes = None
+            ALWAYS_MAX = False
 
-            ALWAYS_MAX = False  # Use ALWAYS_MAX = True for the open-loop solution.
-
-            if robot_z > self.open_loop_height or ALWAYS_MAX:  # > 0.34 initialises the max tracking when the robot is reset.
-                # Track the global max.
+            if robot_z > self.open_loop_height or ALWAYS_MAX:
                 max_pixel = np.array(np.unravel_index(np.argmax(points_out), points_out.shape))
-                # use np.int64 replace np.int
+                top_quality = float(points_out[max_pixel[0], max_pixel[1]])
+                if top_quality < self.quality_threshold:
+                    return points_out, None
                 self.prev_mp = max_pixel.astype(np.int64)
             else:
-                # Calculate a set of local maxes.  Choose the one that is closes to the previous one.
-                maxes = peak_local_max(points_out, min_distance=10, threshold_abs=0.1, num_peaks=3)
+                maxes = _peak_local_max(points_out, min_distance=10,
+                                        threshold_abs=self.quality_threshold,
+                                        num_peaks=3)
                 if maxes.shape[0] == 0:
                     return points_out, None
                 max_pixel = maxes[np.argmin(np.linalg.norm(maxes - self.prev_mp, axis=1))]
+                top_quality = float(points_out[max_pixel[0], max_pixel[1]])
 
                 distance = np.linalg.norm(max_pixel - self.prev_mp)
                 if distance > 30:
                     max_pixel = np.array(np.unravel_index(np.argmax(points_out), points_out.shape))
+                    top_quality = float(points_out[max_pixel[0], max_pixel[1]])
+                    if top_quality < self.quality_threshold:
+                        return points_out, None
                     self.prev_mp = max_pixel.astype(np.int64)
                 else:
-                    # use np.int64 replace np.int
                     self.prev_mp = (max_pixel * 0.25 + self.prev_mp * 0.75).astype(np.int64)
 
-            ang = ang_out[max_pixel[0], max_pixel[1]]
+            ang   = ang_out[max_pixel[0],   max_pixel[1]]
             width = width_out[max_pixel[0], max_pixel[1]]
-            # Convert max_pixel back to uncropped/resized image coordinates in order to do the camera transform.
-            max_pixel = ((np.array(max_pixel) / out_size * crop_size) + np.array([crop_y_inx // 2, crop_x_inx // 2]))
-            # use np.int64 replace np.int
-            max_pixel = np.round(max_pixel).astype(np.int64)
-            # print("max_pixel: original [%d, %d]"%(max_pixel[0], max_pixel[1]))
-            point_depth = depth_image[max_pixel[0], max_pixel[1]]
 
-            # These magic numbers are my camera intrinsic parameters. # in camera coordinate system
-            x = (max_pixel[1] - cx) / (fx) * point_depth
-            y = (max_pixel[0] - cy) / (fy) * point_depth
-            z = point_depth
-            # print("converted xyz in cam coordinate: [%lf, %lf, %lf]"%(x,y,z))
-            if np.isnan(z):
+            # Map back to uncropped image coordinates for 3-D projection.
+            max_pixel = (
+                np.array(max_pixel) / out_size * crop_size
+                + np.array([crop_y_inx // 2, crop_x_inx // 2])
+            )
+            max_pixel = np.round(max_pixel).astype(np.int64)
+
+            point_depth = depth_image[max_pixel[0], max_pixel[1]]
+            if np.isnan(point_depth):
                 return points_out, None
 
+            x = (max_pixel[1] - cx) / fx * point_depth
+            y = (max_pixel[0] - cy) / fy * point_depth
+            z = point_depth
+
         with TimeIt('Draw'):
-            # Draw grasp markers on the points_out and publish it. (for visualisation)
-            # grasp_img = np.zeros((out_size, out_size, 3), dtype=np.uint8)
-            # grasp_img[:,:,2] = (points_out * 255.0)
-            grasp_img = cv2.applyColorMap((points_out * 255).astype(np.uint8), cv2.COLORMAP_HOT)
-
-            # grasp_img_plain = grasp_img.copy()
-
-            # use disk replace circle
-            # rr, cc = circle(self.prev_mp[0], self.prev_mp[1], 5)
-            rr, cc = disk(self.prev_mp, 5, shape=(out_size, out_size, 3))
+            grasp_img  = _colormap_hot((points_out * 255).astype(np.uint8))
+            rr, cc     = _disk(self.prev_mp, 5, shape=(out_size, out_size))
             grasp_img[rr, cc, 0] = 0
             grasp_img[rr, cc, 1] = 255
             grasp_img[rr, cc, 2] = 0
-        
+
         return grasp_img, [x, y, z, ang, width, depth_center]

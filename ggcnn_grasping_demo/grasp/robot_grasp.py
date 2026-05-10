@@ -93,6 +93,20 @@ class RobotGrasp(object):
 
     def __init__(self, robot_ip, ggcnn_cmd_que, euler_opt, grasp_config):
         self.arm = XArmAPI(robot_ip, report_type='real')
+        try:
+            tcp = self.arm.tcp_offset
+            if tcp is not None and len(tcp) >= 3:
+                print('[RobotGrasp] TCP offset (mm,mm,mm,deg,deg,deg): '
+                      '[{:.2f}, {:.2f}, {:.2f}, {:.2f}, {:.2f}, {:.2f}]'.format(*tcp))
+                if any(abs(v) > 0.5 for v in tcp[:3]):
+                    print('[RobotGrasp] -> nonzero TCP is configured. '
+                          'get_position() returns TCP, not flange. '
+                          'Set GRIPPER_Z_MM = 0 if TCP already represents fingertip.')
+                else:
+                    print('[RobotGrasp] -> no TCP offset; get_position() returns flange. '
+                          'Set GRIPPER_Z_MM to flange→fingertip distance.')
+        except Exception as e:
+            print(f'[RobotGrasp] could not read tcp_offset: {e}')
         self.ggcnn_cmd_que = ggcnn_cmd_que
         self.euler_eef_to_color_opt = euler_opt['EULER_EEF_TO_COLOR_OPT']
         self.euler_eef_to_color_opt2 = self.euler_eef_to_color_opt.copy()
@@ -259,9 +273,20 @@ class RobotGrasp(object):
             self.arm.set_gripper_position(800, wait=True)
 
     def get_eef_pose_m(self):
-        _, eef_pos_mm = self.arm.get_position(is_radian=True)
-        eef_pos_m = [eef_pos_mm[0]*0.001, eef_pos_mm[1]*0.001, eef_pos_mm[2]*0.001, eef_pos_mm[3], eef_pos_mm[4], eef_pos_mm[5]]
-        return eef_pos_m
+        if not self.alive or not self.arm.connected:
+            p = self.CURR_POS
+            return [p[0]*0.001, p[1]*0.001, p[2]*0.001,
+                    math.radians(p[3]), math.radians(p[4]), math.radians(p[5])]
+        try:
+            ret, eef_pos_mm = self.arm.get_position(is_radian=True)
+            if ret != 0 or eef_pos_mm is None or not hasattr(eef_pos_mm, '__len__') or len(eef_pos_mm) < 6:
+                raise ValueError('bad get_position result')
+            return [eef_pos_mm[0]*0.001, eef_pos_mm[1]*0.001, eef_pos_mm[2]*0.001,
+                    eef_pos_mm[3], eef_pos_mm[4], eef_pos_mm[5]]
+        except Exception:
+            p = self.CURR_POS
+            return [p[0]*0.001, p[1]*0.001, p[2]*0.001,
+                    math.radians(p[3]), math.radians(p[4]), math.radians(p[5])]
 
     def grasp(self, data):
         if not self.alive or not self.ready_check or not self.ready_grasp:
@@ -298,9 +323,11 @@ class RobotGrasp(object):
             #     or gp_base[1] * 1000 < self.grasping_range[2] or gp_base[1] * 1000 > self.grasping_range[3]:
             #     return
             av = self.pose_averager.update(np.array([gp_base[0], gp_base[1], gp_base[2], gp_base[5]]))
-            av2 = self.pose_averager2.update(np.array([gp_base2[0], gp_base2[1], gp_base2[2], gp_base2[5]]))
-            if self.GRASP_STATUS == 0:
-                av = av2
+            # Original demo used a second averager with the calibration's xy zeroed during
+            # GRASP_STATUS==0 ("rough approach"). For nontrivial camera xy offsets that produces
+            # a large constant xy error (≈ |t_xy| of the calibration), so we always use the
+            # full calibration instead.
+            _ = self.pose_averager2.update(np.array([gp_base2[0], gp_base2[1], gp_base2[2], gp_base2[5]]))
         else:
             # gp_base = geometry_msgs.msg.Pose()
             gp_base = [0] * 6
@@ -314,8 +341,22 @@ class RobotGrasp(object):
             GOAL_POS = [av[0] * 1000, av[1] * 1000, av[2] * 1000 + self.gripper_z_mm, 180, 0, 0]
         else:
             GOAL_POS = [av[0] * 1000, av[1] * 1000, av[2] * 1000 + self.gripper_z_mm, 180, 0, math.degrees(ang + np.pi)]
+
+        # Debug: log target every ~30 calls so we can verify against actual object position
+        self._dbg_n = getattr(self, '_dbg_n', 0) + 1
+        if self._dbg_n % 30 == 0:
+            obj_world = (av[0] * 1000, av[1] * 1000, av[2] * 1000)
+            print('[DBG] cam-frame xyz=({:+.3f},{:+.3f},{:+.3f})m  '
+                  'world-obj=({:+.0f},{:+.0f},{:+.0f})mm  '
+                  'GOAL_POS=({:+.0f},{:+.0f},{:+.0f},{:.0f},{:.0f},{:.0f})  '
+                  'EEF=({:+.0f},{:+.0f},{:+.0f})'.format(
+                      d[0], d[1], d[2],
+                      obj_world[0], obj_world[1], obj_world[2],
+                      GOAL_POS[0], GOAL_POS[1], GOAL_POS[2], GOAL_POS[3], GOAL_POS[4], GOAL_POS[5],
+                      euler_base_to_eef[0]*1000, euler_base_to_eef[1]*1000, euler_base_to_eef[2]*1000))
+
         if GOAL_POS[2] < self.grasping_min_z - 10:
-            # print('[IG]', GOAL_POS)
+            print('[IG] z={:.0f} < min_z={:.0f}  GOAL={}'.format(GOAL_POS[2], self.grasping_min_z, [round(v,1) for v in GOAL_POS]))
             return
         GOAL_POS[2] = max(GOAL_POS[2], self.grasping_min_z)
 
