@@ -24,3 +24,15 @@ run.log
 .DS_Store
 .idea/
 .vscode/
+
+# Pre-existing entries from upstream baseline (preserved):
+build/
+dist/
+*.py[cod]
+*$py.class
+*.old
+*.old.*
+*.patch
+proj
+rs_ggcnn_demo
+ggcnn_grasping_demo/tmp.txt
