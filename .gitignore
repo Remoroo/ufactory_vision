@@ -1,14 +1,26 @@
-files__pycache__/
-.idea
-*.py[cod]
-*$py.class
-build/
-dist/
+# Byte-compiled
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Environments
+.venv/
+venv/
+env/
 *.egg-info/
+
+# Remoroo runtime
+.remoroo/
+
+# Workflow runtime data — gitignored, regenerated on the Jetson.
+data/replay_buffer.parquet
+data/finetuned/
+data/eval_log/
+*.log
+run.log
+
+# Editor leftovers
+.DS_Store
+.idea/
 .vscode/
-*.old.*
-*.old
-*.patch
-proj
-rs_ggcnn_demo
-ggcnn_grasping_demo/tmp.txt

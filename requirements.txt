@@ -1,0 +1,18 @@
+# Core ML / numerics — installable on Jetson Orin via pip.
+torch>=2.0
+torchvision>=0.15
+numpy>=1.24
+pyarrow>=14
+opencv-python>=4.8
+scipy>=1.10
+
+# Robot SDK — needs ≥ 1.17 for set_external_device_monitor_params(2, ·).
+xarm-python-sdk>=1.17
+
+# psutil for the harness budget tracker (optional but recommended)
+psutil>=5.9
+
+# Note: the ZED Python wrapper (`pyzed.sl`) is NOT pip-installable. Install
+# the ZED SDK from https://www.stereolabs.com/developers/release/ on the
+# Jetson, then run `python /usr/local/zed/get_python_api.py` to install
+# `pyzed`. The bundled `ggcnn_grasping_demo` already depends on this.
