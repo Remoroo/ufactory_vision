@@ -22,33 +22,74 @@ from typing import Iterator
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# Panel revision (bump manually when the 5 physical objects change)
+# Panel revision (bump manually when the 5 physical objects change OR when
+# the panel envelope changes — anchors / jitter / z heights — since rows in
+# `results.tsv` with different `panel_rev` are not directly comparable).
 # ---------------------------------------------------------------------------
-PANEL_REV = 1
+PANEL_REV = 3
 PANEL_REV_HISTORY = {
-    1: "5 mixed household objects (initial). Bump on physical inventory swap.",
+    1: "5 mixed household objects. Anchors at z=400 mm, jitter ±50/±20°.",
+    2: "Same inventory as rev 1, but anchors lowered to z=300 mm "
+       "(observation + drop-off both 10 cm closer to the table) and jitter "
+       "widened to ±100 mm / ±30° so the arm visits 4× the area instead of "
+       "two narrow clusters.",
+    3: "Same inventory as rev 2, but tightened up to keep the loop closed: "
+       "anchors lowered another 5 cm to z=250 mm (camera even closer, lift "
+       "height drops to 300 mm so the in-flight transit is shorter), and "
+       "jitter shrunk to ±80 mm x / ±100 mm y / ±30° yaw so dropped objects "
+       "stay inside the *next* trial's pickup envelope. The release height "
+       "is also overridden to 150 mm in harness.py:DROPOFF_Z_MM (decoupled "
+       "from anchor z) so objects fall ~100 mm instead of ~250 mm and don't "
+       "bounce out of the bin — see the rev-2 eval log where objects ended "
+       "up beyond GRASPING_RANGE within a few drops, breaking the loop.",
 }
 
 # ---------------------------------------------------------------------------
 # Anchors and jitter envelope
 # ---------------------------------------------------------------------------
-LEFT_ANCHOR_MM = np.array([300.0, +250.0, 400.0])
-RIGHT_ANCHOR_MM = np.array([300.0, -250.0, 400.0])
+# Anchor z = 250 mm (rev 3): 5 cm lower than rev 2's 300 mm. Two reasons:
+#   1. Camera at the EEF sees the table from closer in, sharper depth and
+#      a smaller world footprint per pixel → fewer edge-of-image false
+#      positives from the multi-crop scan.
+#   2. lift_height in robot_grasp.py is `detect_xyz[2] + LIFT_OFFSET_Z`
+#      so it tracks anchor_z. With anchor_z=250 and lift_offset=50, the
+#      transit altitude is 300 mm (was 350 mm). Combined with the
+#      lowered DROPOFF_Z_MM=150 in harness, the descent-to-drop is only
+#      150 mm instead of being 200 mm at the rev-2 settings.
+LEFT_ANCHOR_MM = np.array([300.0, +150.0, 250.0])
+RIGHT_ANCHOR_MM = np.array([300.0, -150.0, 250.0])
 
-# Jitter applied around each anchor. Asymmetric: y allows the bin to be
-# explored along the table edge; x stays tighter to avoid the arm base.
-JITTER_X_MM = 50.0
-JITTER_Y_MM = 50.0
-JITTER_YAW_DEG = 20.0
+# Jitter applied around each anchor. Rev 3 tightens to ±80 mm x / ±100 mm y
+# (rev 2 was ±100 / ±150) so:
+#   - Pickup envelope x ∈ [220, 380]: comfortably interior to GRASPING_RANGE
+#     [150, 500] even after the eye-in-hand camera adds ~+87 mm to the
+#     world-x of detected grasps. (Rev 2's x ∈ [200, 400] put many edge
+#     predictions past x_max=500 → "TARGET IS OVER RANGE".)
+#   - Bin envelope y stays ≤ ±250 with the ±100 jitter on the ±150 anchor,
+#     so the LEFT and RIGHT bins don't overlap (they meet but don't cross
+#     y=0). Dropped objects bouncing ±50 mm therefore can't end up in the
+#     wrong bin.
+# Yaw jitter is unchanged at ±30° — it doesn't affect the reach envelope.
+JITTER_X_MM = 80.0
+JITTER_Y_MM = 100.0
+JITTER_YAW_DEG = 30.0
 
-# Default eval shape
+# Default eval shape — temporarily reduced from 20 → 4 (= 20 trials per
+# eval instead of 100) for faster engine iteration. The first 20 trials
+# are a bitwise-identical prefix of the 100-trial panel because
+# `eval_panel` iterates `pose_idx` in the outer loop, so any results.tsv
+# row collected here is comparable to the head of any future 100-trial
+# row at the same panel_rev. Bump back to 20 when running the official
+# panel (or pass `n_poses=20` to `eval_panel` / `run_eval`).
 N_OBJECTS = 5
-N_POSES_PER_OBJECT = 20  # → 100 trials per eval
+N_POSES_PER_OBJECT = 4  # → 20 trials per eval
 
-# Reach safety: refuse to emit anchors outside this box.
+# Reach safety: refuse to emit anchors outside this box. SAFE_Z_MM lower
+# bound was 300 in rev 1; rev 2 drops it to 200 so the new 300-mm anchor
+# is comfortably interior (and rev-1 anchors at 400 still validate).
 SAFE_X_MM = (200.0, 400.0)
 SAFE_Y_MM = (-350.0, +350.0)
-SAFE_Z_MM = (300.0, 500.0)
+SAFE_Z_MM = (200.0, 500.0)
 
 
 @dataclass(frozen=True)

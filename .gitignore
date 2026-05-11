@@ -36,3 +36,12 @@ dist/
 proj
 rs_ggcnn_demo
 ggcnn_grasping_demo/tmp.txt
+
+# model weights / generated outputs
+*.pt
+*.pth
+*.onnx
+debug_images/
+runs/
+outputs/
+logs/

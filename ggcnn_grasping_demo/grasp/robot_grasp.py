@@ -374,13 +374,17 @@ class RobotGrasp(object):
 
         if self.GRASP_STATUS == 0:
             self.GOAL_POS = GOAL_POS
-            z = max(self.CURR_POS[2], 380)
+            # Use the configured transit height instead of the old hard-coded
+            # 380 mm hover. Eval rev-3 sets detect_z=250 and lift_height=300;
+            # climbing to 380 wastes ~1.6 s per approach and makes watchdog
+            # STOPs more likely while descending back to the object.
+            z = max(self.CURR_POS[2], self.lift_height)
             self.arm.set_position(x=self.GOAL_POS[0], y=self.GOAL_POS[1], z=z,
                                   roll=self.GOAL_POS[3], pitch=self.GOAL_POS[4], yaw=self.GOAL_POS[5], 
                                   speed=100, acc=1000, wait=False)
 
         elif self.GRASP_STATUS == 1:
-            z = max(self.CURR_POS[2], 380)
+            z = max(self.CURR_POS[2], self.lift_height)
             self.GOAL_POS = GOAL_POS
             self.arm.set_position(x=GOAL_POS[0], y=GOAL_POS[1], z=z, roll=GOAL_POS[3], pitch=GOAL_POS[4], yaw=GOAL_POS[5], speed=200, acc=1000, wait=False)
             self.GRASP_STATUS = 2

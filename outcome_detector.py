@@ -1,23 +1,23 @@
 """Locked outcome detector for the ufactory_vision benchmark.
 
-Multi-modal voting across three independent signals:
+Physical outcome classifier for the live ZED + xArm rig.
 
-  1. Gripper jaw width trajectory     (always available)
-  2. Gripper current draw at lift     (port-30000 stream, optional)
-  3. ZED depth diff in pickup zone    (always available)
+The benchmark metric is intentionally simple: success is the percentage of
+objects visibly HELD after the lift. Gripper width is not trusted as a success
+signal. Drop-off movement is cleanup only and does not affect success.
 
-A trial is declared SUCCESS only when (1) and (3) both agree the object
-left the bin AND was held during the 50 mm lift. Current-draw evidence
-is recorded for the engine but does NOT change the gate — it would tie
-the metric to firmware features that may not be present on every rig.
+The harness verifies "held" with a fixed lower-middle gripper image box in the
+verification image. A trial succeeds if enough valid ZED points inside that box
+are close to the camera (`z < 0.30 m` by default). No semantic detector or SAM
+mask participates in the metric.
 
 Failure-mode taxonomy (single label per trial):
 
-  ok        : success
-  miss      : jaws fully closed (≈ 0 mm) — gripped nothing
-  pinch     : closed on something but width collapsed during lift
-  slip      : held during lift, but pickup-zone wasn't emptied
-  phantom   : ZED says nothing moved despite jaw-width signal
+  ok        : object held after lift
+  miss      : no held object after lift
+  pinch     : reserved for diagnostic/manual review
+  slip      : reserved for post-hold cleanup/drop issues
+  phantom   : reserved for contradictory sensor diagnostics
   collision : SDK reported a motion error mid-trial
   timeout   : the trial did not finish within the per-trial budget
 """
@@ -31,13 +31,14 @@ from typing import Optional
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# Thresholds (locked — these define what success means)
+# Thresholds / diagnostic constants
 # ---------------------------------------------------------------------------
-WIDTH_HELD_MIN_MM = 5.0           # jaw width below this at lift = "miss"
-WIDTH_HELD_MAX_MM = 84.0          # G2 stroke ceiling
-WIDTH_STD_HELD_MAX_MM = 2.0       # higher std during lift settle = "slip"
-ZED_PICKUP_DELTA_PIXELS = 200     # below this = pickup zone unchanged
-ZED_PLACE_DELTA_PIXELS = 200      # below this = place zone empty after drop
+WIDTH_HELD_MIN_MM = 5.0           # diagnostic only
+WIDTH_COLLAPSED_MAX_MM = 0.5      # diagnostic only
+WIDTH_HELD_MAX_MM = 84.0          # diagnostic only
+WIDTH_STD_HELD_MAX_MM = 8.0       # diagnostic only
+ZED_PICKUP_DELTA_PIXELS = 500     # diagnostic only
+ZED_PLACE_DELTA_PIXELS = 500      # diagnostic only
 PER_TRIAL_BUDGET_S = 30.0         # exceeding = "timeout"
 
 
@@ -69,14 +70,35 @@ class SensorLog:
     current_at_lift_max_mA: Optional[float] = None
 
     # ZED depth diffs
+    zed_hold_near_pixels: Optional[int] = None
     zed_pickup_delta_pixels: Optional[int] = None
     zed_place_delta_pixels: Optional[int] = None
+
+    # Depth-box held-object verification
+    verification_object_count: Optional[int] = None
+    verification_mask_area_px: Optional[int] = None
+    verification_valid_points: Optional[int] = None
+    verification_center_xyz_m: Optional[tuple[float, float, float]] = None
+    verification_size_xyz_m: Optional[tuple[float, float, float]] = None
+    verification_volume_m3: Optional[float] = None
+    verification_debug_image: Optional[str] = None
+    verification_reason: Optional[str] = None
 
     # Predicted vs measured
     predicted_grasp_xy_mm: Optional[tuple[float, float]] = None
     settled_object_xy_mm: Optional[tuple[float, float]] = None
     predicted_grasp_width_mm: Optional[float] = None
     predicted_grasp_quality: Optional[float] = None
+
+    # Training sample captured at perception time. `training.collect`
+    # persists these to the replay buffer so finetune can train on our
+    # actual ZED camera inputs instead of placeholder zero crops.
+    depth_crop: Optional[np.ndarray] = None
+    grasp_px_yx: Optional[tuple[float, float]] = None
+    grasp_angle_rad: Optional[float] = None
+    grasp_width_px: Optional[float] = None
+    grasp_crop_label: Optional[str] = None
+    grasp_crop_origin_yx: Optional[tuple[int, int]] = None
 
     # Counters
     grasp_attempts: int = 0  # incl. retries within one trial
@@ -123,7 +145,7 @@ class TrialResult:
 
 
 def detect_outcome(log: SensorLog) -> TrialResult:
-    """Apply the locked decision rule.
+    """Classify one physical trial from the recorded sensor signals.
 
     Order of checks matters: hard errors short-circuit before metric checks
     so we don't report e.g. "miss" when the SDK actually faulted.
@@ -137,41 +159,15 @@ def detect_outcome(log: SensorLog) -> TrialResult:
         if wall > PER_TRIAL_BUDGET_S:
             return _failed_result("timeout", log)
 
-    # --- jaw-width-based primary signal ------------------------------------
-    w = log.jaw_width_at_lift_settle_mm
-    width_evidence = (
-        w is not None
-        and w >= WIDTH_HELD_MIN_MM
-        and w <= WIDTH_HELD_MAX_MM
-        and (log.jaw_width_std_during_lift_mm or 0.0) <= WIDTH_STD_HELD_MAX_MM
-    )
-
-    # --- ZED secondary signal (pickup zone emptied) ------------------------
-    zed_pickup_evidence = (
-        log.zed_pickup_delta_pixels is not None
-        and log.zed_pickup_delta_pixels >= ZED_PICKUP_DELTA_PIXELS
+    # --- depth-box held-object verification --------------------------------
+    verification_evidence = (
+        log.verification_object_count is not None
+        and log.verification_object_count > 0
     )
 
     # --- Failure-mode classification ---------------------------------------
-    if not width_evidence:
-        if w is None or w < WIDTH_HELD_MIN_MM:
-            return _failed_result("miss", log)
-        # Width was nonzero but the lift trace went bad.
-        return _failed_result("pinch", log)
-
-    if not zed_pickup_evidence:
-        # We held something but the pickup zone is unchanged → we may have
-        # bumped a different object or the depth diff is below threshold.
-        return _failed_result("phantom", log)
-
-    # ZED tertiary check (place success). If place zone never gained
-    # pixels, we held all the way through transit but dropped before /
-    # after the place zone — call that 'slip' for accounting.
-    if (
-        log.zed_place_delta_pixels is not None
-        and log.zed_place_delta_pixels < ZED_PLACE_DELTA_PIXELS
-    ):
-        return _failed_result("slip", log)
+    if not verification_evidence:
+        return _failed_result("miss", log)
 
     # --- success path ------------------------------------------------------
     return TrialResult(

@@ -1,4 +1,5 @@
 import math
+import os
 import numpy as np
 import pyzed.sl as sl
 
@@ -43,7 +44,7 @@ class ZedCamera:
         init.camera_resolution = sl.RESOLUTION.AUTO   # picks camera's native resolution
         init.depth_mode = getattr(sl.DEPTH_MODE, depth_mode)
         init.coordinate_units = sl.UNIT.METER
-        init.depth_minimum_distance = 0.2             # 20 cm minimum
+        init.depth_minimum_distance = float(os.environ.get("UFACTORY_ZED_DEPTH_MIN_M", "0.05"))
 
         err = self._cam.open(init)
         if err != sl.ERROR_CODE.SUCCESS:
@@ -57,7 +58,7 @@ class ZedCamera:
         print(f'[ZedCamera] SN {serial_number} opened: '
               f'{res.width}x{res.height} @ {cfg.fps}fps  '
               f'FW={cfg.firmware_version}  depth={depth_mode}  '
-              f'conf<={confidence_threshold}')
+              f'conf<={confidence_threshold}  depth_min={init.depth_minimum_distance:.2f}m')
 
         # ZED confidence scale is 1..100 where LOWER value = more confident.
         # confidence_threshold discards pixels whose confidence value is GREATER

@@ -100,12 +100,48 @@ class _BufferDataset(Dataset):
             depth = torch.nn.functional.pad(
                 depth, (0, max(0, 300 - depth.shape[-1]), 0, max(0, 300 - depth.shape[-2])),
             )
-        # Synthesise a target heatmap from exec_pose for the regression
-        # term. Real engine work goes here — engine should construct
-        # proper labels from the executed pose + outcome.
-        target_pos = torch.zeros_like(depth)
+        grasp_yx = torch.tensor(row.grasp_px_yx, dtype=torch.float32)
+        angle = torch.tensor([row.grasp_angle_rad], dtype=torch.float32)
+        width = torch.tensor([row.grasp_width_px / 150.0], dtype=torch.float32)
         success = torch.tensor([1.0 if row.success else 0.0], dtype=torch.float32)
-        return depth, target_pos, success
+        return depth, grasp_yx, angle, width, success
+
+
+def _make_targets(
+    grasp_yx: torch.Tensor,
+    angle: torch.Tensor,
+    width: torch.Tensor,
+    success: torch.Tensor,
+    out_h: int,
+    out_w: int,
+    device: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build dense GGCNN targets from collected grasp pixels.
+
+    Success rows get a Gaussian positive heatmap at the executed grasp.
+    Failure rows get an all-zero heatmap at the attempted point, so the
+    quality head learns to suppress bad camera/pose examples.
+    """
+    b = grasp_yx.shape[0]
+    yy = torch.arange(out_h, device=device, dtype=torch.float32).view(1, out_h, 1)
+    xx = torch.arange(out_w, device=device, dtype=torch.float32).view(1, 1, out_w)
+    gy = (grasp_yx[:, 0].to(device) / 300.0 * out_h).view(b, 1, 1)
+    gx = (grasp_yx[:, 1].to(device) / 300.0 * out_w).view(b, 1, 1)
+    valid = torch.isfinite(gy) & torch.isfinite(gx)
+    gy = torch.where(valid, gy, torch.zeros_like(gy))
+    gx = torch.where(valid, gx, torch.zeros_like(gx))
+    sigma = max(out_h, out_w) * 0.035
+    heat = torch.exp(-((yy - gy) ** 2 + (xx - gx) ** 2) / (2 * sigma ** 2))
+    heat = heat.unsqueeze(1)
+    success_mask = success.to(device).view(b, 1, 1, 1)
+    valid_mask = valid.view(b, 1, 1, 1).float()
+    pos_target = heat * success_mask * valid_mask
+
+    ang = angle.to(device).view(b, 1, 1, 1)
+    cos_target = torch.cos(2 * ang).expand(b, 1, out_h, out_w)
+    sin_target = torch.sin(2 * ang).expand(b, 1, out_h, out_w)
+    width_target = width.to(device).view(b, 1, 1, 1).clamp(0, 1).expand(b, 1, out_h, out_w)
+    return pos_target, cos_target, sin_target, width_target, success_mask * valid_mask
 
 
 def finetune() -> None:
@@ -132,14 +168,22 @@ def finetune() -> None:
 
         epoch_loss = 0.0
         n_batches = 0
-        for depth, target_pos, success in loader:
+        for depth, grasp_yx, angle, width, success in loader:
             depth = depth.to(device)
-            target_pos = target_pos.to(device)
             pos_pred, cos_pred, sin_pred, width_pred = model(depth)
+            target_pos, target_cos, target_sin, target_width, mask = _make_targets(
+                grasp_yx, angle, width, success,
+                pos_pred.shape[-2], pos_pred.shape[-1], device,
+            )
 
-            # Regression term — only on successful trials.
-            mask = success.to(device).view(-1, 1, 1, 1)
-            reg = ((pos_pred - target_pos) ** 2 * mask).mean()
+            # Quality learns both positives and negatives; angle/width train
+            # only where the grasp actually succeeded.
+            pos_loss = ((pos_pred - target_pos) ** 2).mean()
+            head_den = mask.sum().clamp_min(1.0)
+            cos_loss = (((cos_pred - target_cos) ** 2) * mask).sum() / head_den
+            sin_loss = (((sin_pred - target_sin) ** 2) * mask).sum() / head_den
+            width_loss = (((width_pred - target_width) ** 2) * mask).sum() / head_den
+            reg = pos_loss + 0.25 * (cos_loss + sin_loss + width_loss)
 
             # Margin term — placeholder; engine should fill in once
             # depth crops are properly captured by the harness.
@@ -153,5 +197,5 @@ def finetune() -> None:
             n_batches += 1
         print(f"[finetune] epoch {epoch + 1}/{EPOCHS}  loss={epoch_loss / max(n_batches, 1):.4f}")
 
-    torch.save(model.state_dict(), str(OUTPUT_PATH))
-    print(f"[finetune] saved weights → {OUTPUT_PATH}")
+    torch.save(model, str(OUTPUT_PATH))
+    print(f"[finetune] saved model → {OUTPUT_PATH}")

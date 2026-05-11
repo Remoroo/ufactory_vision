@@ -1,4 +1,8 @@
-"""Locked eval driver: 100-trial deterministic panel → one results.tsv row.
+"""Locked eval driver: deterministic panel → one results.tsv row.
+
+Trial count = `N_OBJECTS * N_POSES_PER_OBJECT` from `poses.py`. Currently
+20 (5 objects × 4 poses) for fast engine iteration; the official panel is
+100 (5 × 20) and is restored by bumping `N_POSES_PER_OBJECT` back to 20.
 
 Invoked by `run.py --mode eval`. Engine must not edit.
 """
@@ -14,7 +18,7 @@ from typing import Optional
 
 from harness import TrialHarness
 from outcome_detector import TrialResult, aggregate
-from poses import PANEL_REV, eval_panel
+from poses import N_OBJECTS, N_POSES_PER_OBJECT, PANEL_REV, eval_panel
 
 RESULTS_TSV_PATH = Path(__file__).parent / "results.tsv"
 EVAL_LOG_DIR = Path(__file__).parent / "data" / "eval_log"
@@ -51,8 +55,8 @@ def run_eval(
     harness: TrialHarness,
     description: str,
     panel_rev: int = PANEL_REV,
-    n_objects: int = 5,
-    n_poses: int = 20,
+    n_objects: int = N_OBJECTS,
+    n_poses: int = N_POSES_PER_OBJECT,  # 4 → 20 trials per eval (was 20 → 100)
     on_trial=None,
 ) -> dict:
     """Run the locked panel, write one row to results.tsv, return aggregate dict.

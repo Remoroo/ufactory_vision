@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from harness import TrialHarness
-from poses import LEFT_ANCHOR_MM, collect_stream
+from poses import collect_stream
 from training.replay_buffer import BufferRow, append
 
 # Editable knobs
@@ -41,30 +41,44 @@ def collect(harness: TrialHarness, n_trials: int) -> None:
             n_succ += 1
         if not result.success and not SAVE_FAILED_TRIALS:
             continue
-        # Build a depth-crop placeholder. The harness doesn't currently
-        # expose the depth crop directly; we record a tiny synthetic
-        # 1×1 placeholder when missing so the buffer schema stays valid.
-        # Engine: extend the harness sensor log to capture the actual
-        # 300×300 crop when needed.
-        depth_crop = np.zeros((DEPTH_CROP_PX, DEPTH_CROP_PX), dtype=np.float32)
-
         log = result.sensor_log
+        depth_crop = (
+            np.asarray(log.depth_crop, dtype=np.float32)
+            if log and log.depth_crop is not None
+            else np.zeros((DEPTH_CROP_PX, DEPTH_CROP_PX), dtype=np.float32)
+        )
+        grasp_px_yx = (
+            list(map(float, log.grasp_px_yx))
+            if log and log.grasp_px_yx is not None
+            else [float("nan"), float("nan")]
+        )
+        crop_origin_yx = (
+            list(map(int, log.grasp_crop_origin_yx))
+            if log and log.grasp_crop_origin_yx is not None
+            else [0, 0]
+        )
         exec_pose = [
             float(trial_pose.pickup_xyz_mm[0]),
             float(trial_pose.pickup_xyz_mm[1]),
             float(trial_pose.pickup_xyz_mm[2]),
             float(trial_pose.pickup_yaw_deg),
-            float(log.predicted_grasp_width_mm) if (log and log.predicted_grasp_width_mm is not None) else float("nan"),
+            float(log.grasp_width_px) if (log and log.grasp_width_px is not None) else float("nan"),
         ]
-        anchor = "LEFT" if np.allclose(
-            trial_pose.pickup_xyz_mm[1], LEFT_ANCHOR_MM[1], atol=1e-3
-        ) else "RIGHT"
+        anchor = "LEFT" if float(trial_pose.pickup_xyz_mm[1]) >= 0 else "RIGHT"
+        # Positive data means the verification camera saw an object held
+        # after lift. Pickup/drop scene motion is not a training label.
+        train_success = result.success
         rows.append(BufferRow(
             trial_idx=trial_pose.trial_idx,
             timestamp=time.time(),
             depth_crop=depth_crop,
+            grasp_px_yx=grasp_px_yx,
+            grasp_angle_rad=float(log.grasp_angle_rad) if (log and log.grasp_angle_rad is not None) else float("nan"),
+            grasp_width_px=float(log.grasp_width_px) if (log and log.grasp_width_px is not None) else float("nan"),
+            crop_label=str(log.grasp_crop_label) if (log and log.grasp_crop_label is not None) else "none",
+            crop_origin_yx=crop_origin_yx,
             exec_pose=exec_pose,
-            success=result.success,
+            success=train_success,
             fail_mode=result.fail_mode,
             ttp_s=result.time_to_pick_s if result.time_to_pick_s is not None else float("nan"),
             pose_resid_mm=result.pose_resid_xy_mm if result.pose_resid_xy_mm is not None else float("nan"),

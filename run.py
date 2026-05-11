@@ -4,7 +4,9 @@ Modes:
   iterate  (default) — run one full engine iteration: collect → finetune → eval
   collect            — run N jittered training trials, append to replay buffer
   finetune           — heads-only fine-tune of GGCNN on the replay buffer
-  eval               — run the locked 100-trial panel, append a results.tsv row
+  eval               — run the locked deterministic panel (currently 20 trials;
+                        see `poses.py:N_POSES_PER_OBJECT`), append a row to
+                        results.tsv
   demo               — call the original example/zed/run_zed_grasp.py for manual
                        sanity-checking (untouched baseline behaviour)
 
@@ -98,7 +100,7 @@ def main() -> int:
             print("[run] iterate: finetune")
             finetune()
 
-            print("[run] iterate: eval (100 trials)")
+            print("[run] iterate: eval (locked panel)")
             outcome = run_eval(
                 harness,
                 description=args.description or f"iterate at {time.strftime('%Y-%m-%d %H:%M')}",

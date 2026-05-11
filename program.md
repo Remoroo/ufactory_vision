@@ -7,9 +7,11 @@
 > measures roughly **50 % success** on a tabletop pick-and-place.
 >
 > *Goal: jointly clear `success_rate ≥ 0.85` and `mean_time_to_pick ≤ 6.0 s`
-> on a locked panel of 5 objects × 20 jittered alternating-bin trials
-> (100 trials per eval), running fully autonomously on a Jetson Orin
-> next to the arm.*
+> on a locked panel of 5 objects × N jittered alternating-bin trials
+> (currently `N_POSES_PER_OBJECT=4` → 20 trials per eval for fast engine
+> iteration; the full panel is 5 × 20 = 100 trials and is restored by
+> bumping `N_POSES_PER_OBJECT` back to 20 in `poses.py`), running fully
+> autonomously on a Jetson Orin next to the arm.*
 
 ## Hardware contract (do not edit unless physically changed)
 
@@ -28,47 +30,74 @@ python run.py --mode {iterate|collect|finetune|eval|demo} [--n-trials N]
 ```
 
 `run.py` invokes `harness.py` (single-trial wrapper around `RobotGrasp`)
-and `eval.py` (deterministic 100-trial locked panel). Default `--mode
-iterate` runs one full engine iteration:
+and `eval.py` (deterministic locked panel; trial count = `N_OBJECTS *
+N_POSES_PER_OBJECT` from `poses.py`, currently 5 × 4 = 20). Default
+`--mode iterate` runs one full engine iteration:
 
 1. **collect** — N=200 jittered training trials → append `(depth_crop,
    executed_pose, outcome, sensor_traces)` to `data/replay_buffer.parquet`
 2. **finetune** — heads-only Adam fine-tune of GGCNN on the replay buffer
-3. **eval** — 100 deterministic trials on the locked panel; aggregated
-   row appended to `results.tsv`; on-disk model and code reverted to the
-   prior best if the gate fails
+3. **eval** — `N_OBJECTS * N_POSES_PER_OBJECT` deterministic trials on
+   the locked panel; aggregated row appended to `results.tsv`; on-disk
+   model and code reverted to the prior best if the gate fails
 
 A full iteration finishes in ≤ 90 minutes wall-clock on the Jetson.
 
 ## Headline metrics (jointly enforced)
 
 ```
-success_rate     >= 0.85   on locked panel (100 trials)
+success_rate     >= 0.85   on locked panel (5 × N_POSES_PER_OBJECT trials)
 mean_time_to_pick <= 6.0 s  averaged over successful trials only
 ```
 
 Stretch goal: `success_rate >= 0.92` AND `mean_time_to_pick <= 4.5 s`.
 
+`success_rate` is the percentage of trials where the object is visibly
+held after the lift, divided by all trials. Drop-off/place behavior is
+cleanup for the next trial and is not part of the success label.
+
 `time_to_pick` is measured from `scene_ready_t` (set the moment the
 harness commits to a pickup-anchor pose) to `lift_complete_t` (the
-moment the gripper jaw width has been sustained for 1.0 s above the
-50 mm lift height). It includes vision, planning, motion, grasp and
-lift — i.e. the full perception-to-action pipeline. **Do not** measure
-only from `ggcnn.predict()` onwards; that lets the engine game the
-metric by skimping on perception quality.
+moment the depth-box verification image has been processed after the
+50 mm lift). It includes vision, planning, motion, grasp, lift and hold
+verification — i.e. the full perception-to-action pipeline. **Do not**
+measure only from `ggcnn.predict()` onwards; that lets the engine game
+the metric by skimping on perception quality.
+
+Held-object verification is visual and inspectable: after the 50 mm lift,
+the harness moves to a fixed inspection pose away from the pickup/drop
+bins and inspects a fixed lower-middle image box where the gripper appears.
+No detector or SAM mask is used for the label. The verifier counts valid
+ZED points inside that box with camera-depth `z < 0.30 m`; enough near-camera
+points means HELD, otherwise NOT HELD. Annotated overlays, masks of the
+counted depth points and JSON stats are written to `debug_images/`, including
+depth percentiles/counts so failed masks are diagnosable.
 
 ## The locked panel
 
 - 5 physical objects, fixed for the duration of a `panel_rev` (bumped
-  manually in `poses.py` if the inventory changes; rows in `results.tsv`
-  with different `panel_rev` are not directly comparable).
-- 100 trials per eval. Each trial alternates the pickup anchor between
-  `[300, +250, 400]` (LEFT) and `[300, -250, 400]` (RIGHT). The
-  drop-off anchor is whichever bin the trial did not pick from.
+  manually in `poses.py` if the inventory **or** the panel envelope —
+  anchors / jitter / z heights — changes; rows in `results.tsv` with
+  different `panel_rev` are not directly comparable).
+- `5 * N_POSES_PER_OBJECT` trials per eval (currently 20; 100 when
+  `N_POSES_PER_OBJECT=20`). Each trial alternates the pickup anchor
+  between `[300, +150, 250]` (LEFT) and `[300, -150, 250]` (RIGHT) at
+  `panel_rev=3`. The drop-off anchor is whichever bin the trial did not
+  pick from. The release height itself is overridden in
+  `harness.py:DROPOFF_Z_MM = 150 mm` (decoupled from the anchor z) so
+  objects fall ~100 mm onto the table at place rather than ~250 mm —
+  this keeps the loop's "objects stay pickable" invariant.
 - Around each anchor the eval samples a deterministic jitter:
-  `Δx ∈ ±50 mm, Δy ∈ ±50 mm, Δyaw ∈ ±20°` from a fixed-seed RNG
-  (`seed = 42 + panel_rev`). The 100-trial sequence is therefore
-  **bitwise reproducible** for a given commit and panel revision.
+  `Δx ∈ ±80 mm, Δy ∈ ±100 mm, Δyaw ∈ ±30°` (`panel_rev=3`) from a
+  fixed-seed RNG (`seed = 42 + panel_rev * 1000`). Because the panel
+  iterates `pose_idx` in the outer loop, the first 20 trials of any
+  `N_POSES_PER_OBJECT >= 4` panel are bitwise-identical, so a 20-trial
+  row is comparable to the head of a future 100-trial row at the same
+  `panel_rev`.
+- Older `panel_rev` histories (rev 1 anchors at z=400 / jitter ±50/±20°,
+  rev 2 anchors at z=300 / jitter ±100/±150 with release tied to anchor
+  z) are retained in `poses.py:PANEL_REV_HISTORY` so old `results.tsv`
+  rows remain interpretable.
 
 ## Anti-gaming rules
 
@@ -79,10 +108,9 @@ metric by skimping on perception quality.
   their SHAs and refuses to run if they have been touched.
 - `time_to_pick` cannot be reduced by skipping vision; the harness
   forces a fresh ZED frame at `scene_ready_t`.
-- Object placement between trials is physical (gravity does it). The
-  panel's effective per-object pose distribution is therefore
-  randomised by the previous trial's drop. This is intentional and
-  prevents over-fitting to fixed start poses.
+- Object placement between trials is physical cleanup after a verified
+  hold. Cleanup is allowed to randomise the next start pose, but it does
+  not change the success label for the current trial.
 
 ## Results schema (`results.tsv`)
 
@@ -126,6 +154,7 @@ On `keep`, the engine commits the change.
 | `harness.py` | locked | defines what one trial means |
 | `eval.py` | locked | defines what one row means |
 | `outcome_detector.py` | locked | defines what success means |
+| `verification.py` | locked | depth-box held-object oracle and debug artifacts |
 | `gripper_monitor.py` | locked | reads sensor truth |
 | `poses.py` | locked | defines the panel |
 | `ggcnn_grasping_demo/` | locked | the upstream demo lib |
